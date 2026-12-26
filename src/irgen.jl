@@ -42,6 +42,12 @@ function irgen(@nospecialize(job::CompilerJob))
         end
     end
 
+    # Julia's lazy `ccall` bindings, the cached library handle (`ccalllib_<lib>_<n>`) and
+    # address (`ccall_<name>_<n>`) and the PLT entry's slot (`jlplt_<name>_<n>_got`), belong to this module's code alone, but codegen
+    # gives them external linkage. Every module that calls the same C function then defines
+    # the same names, and internalizing keeps them as if they were exported globals.
+    internalize_ccall_bindings!(mod)
+
     # sanitize defined globals (external declaration names are part of their ABI)
     for val in collect(mod.globals)
         isdeclaration(val) && continue
@@ -2006,4 +2012,16 @@ function rewrite_input_uses!(f, new_f, nargs)
             end
         end
     end
+end
+
+# Give Julia's lazy `ccall` bindings (see `irgen`) internal linkage.
+function internalize_ccall_bindings!(mod::LLVM.Module)
+    for gv in mod.globals
+        isdeclaration(gv) && continue
+        gv.linkage == LLVM.Linkage.External || continue
+        if occursin(r"^ccall(lib)?_.+_\d+$", gv.name) || occursin(r"^jlplt_.+_\d+_got$", gv.name)
+            gv.linkage = LLVM.Linkage.Internal
+        end
+    end
+    return
 end

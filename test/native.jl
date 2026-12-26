@@ -3174,6 +3174,36 @@ end
 
 ############################################################################################
 
+@testset "lazy ccall bindings are private" begin
+    # Julia binds `ccall`s to a named library lazily, through globals of its own: the
+    # cached library handle and address (`ccalllib_*`, `ccall_*`) and the PLT entry's slot
+    # (`jlplt_*_got`). Two modules that
+    # call the same C function both define them, so they must not be external, or the
+    # modules cannot be linked together.
+    libc = Sys.iswindows() ? "msvcrt" : Sys.isapple() ? "libSystem.B.dylib" : "libc.so.6"
+    mod = @eval module $(gensym())
+        first(s::String) = ccall((:strlen, $libc), Csize_t, (Cstring,), s)
+        second(s::String) = 2 * ccall((:strlen, $libc), Csize_t, (Cstring,), s)
+    end
+    JuliaContext() do ctx
+        irs = map((mod.first, mod.second)) do f
+            job, _ = Native.create_job(f, (String,); validate=false)
+            GPUCompiler.compile(:llvm, job)
+        end
+        for (ir, _) in irs
+            bindings = [gv for gv in ir.globals if !isdeclaration(gv) &&
+                        (startswith(gv.name, "ccall") || startswith(gv.name, "jlplt_"))]
+            @test !isempty(bindings)
+            @test all(gv -> gv.linkage != LLVM.Linkage.External, bindings)
+        end
+        (dest, dest_meta), (src, src_meta) = irs
+        entries = (dest_meta.entry.name, src_meta.entry.name)
+        GPUCompiler.link_relocatable!(dest, dest_meta.relocations, src, src_meta.relocations)
+        @test all(name -> haskey(dest.functions, name), entries)
+        dispose(dest)
+    end
+end
+
 @testset "assembly" begin
 
 @testset "basic reflection" begin
