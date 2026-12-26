@@ -3204,6 +3204,31 @@ end
     end
 end
 
+@testset "exception personality" begin
+    # Julia's codegen gives functions with exception handlers `__julia_personality` on
+    # Windows. Code for the Julia runtime of a Windows target keeps it; other code doesn't.
+    mod = @eval module $(gensym())
+        @noinline thrower(x) = x < 0 ? error("negative") : x
+        guarded(x) = try thrower(x) catch; 0 end
+    end
+    personalities(ir) = [f.name for f in ir.functions if f.personality !== nothing]
+    for jlruntime in (true, false)
+        JuliaContext() do ctx
+            job, _ = Native.create_job(mod.guarded, (Int,); jlruntime, validate=false)
+            ir, meta = GPUCompiler.compile(:llvm, job)
+            keep = jlruntime && occursin("windows", GPUCompiler.llvm_triple(job.config.target))
+            if keep && Sys.iswindows()
+                @test meta.entry.name in personalities(ir)
+                @test haskey(ir.functions, "__julia_personality")
+            elseif !keep
+                @test isempty(personalities(ir))
+                @test !haskey(ir.functions, "__julia_personality")
+            end
+            dispose(ir)
+        end
+    end
+end
+
 @testset "assembly" begin
 
 @testset "basic reflection" begin

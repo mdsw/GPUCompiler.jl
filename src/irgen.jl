@@ -11,6 +11,12 @@ function irgen(@nospecialize(job::CompilerJob))
     @assert entry_fn !== nothing
     entry = mod.functions[entry_fn]
 
+    # Julia's codegen gives functions with exception handlers `__julia_personality` when it
+    # runs on Windows. Keep it for code that runs on the Julia runtime of a Windows target,
+    # where it is what unwinding through Julia frames needs; remove it for any other target.
+    keep_personality = uses_julia_runtime(job) &&
+                       occursin("windows", llvm_triple(job.config.target))
+
     # clean up incompatibilities
     @tracepoint "clean-up" begin
         for llvmf in mod.functions
@@ -21,7 +27,7 @@ function irgen(@nospecialize(job::CompilerJob))
 
             delete!(llvmf.function_attributes, "probe-stack")
 
-            if Sys.iswindows()
+            if !keep_personality
                 llvmf.personality = nothing
             end
 
@@ -35,7 +41,7 @@ function irgen(@nospecialize(job::CompilerJob))
         end
 
         # remove the exception-handling personality function
-        if Sys.iswindows() && haskey(mod.functions, "__julia_personality")
+        if !keep_personality && haskey(mod.functions, "__julia_personality")
             llvmf = mod.functions["__julia_personality"]
             @compiler_assert isempty(llvmf.uses) job
             erase!(llvmf)
