@@ -3323,6 +3323,24 @@ end
     end
 end
 
+@testset "calls to the Julia runtime" begin
+    # The runtime is in two libraries, libjulia and libjulia-internal, and calls into either
+    # are calls to the runtime, not to unknown functions.
+    @test GPUCompiler.is_julia_runtime_function("jl_argument_error")   # libjulia-internal
+    @test GPUCompiler.is_julia_runtime_function("ijl_gc_small_alloc")  # libjulia-internal
+    @test GPUCompiler.is_julia_runtime_function("jl_nothing")          # both
+    @test !GPUCompiler.is_julia_runtime_function("not_a_julia_function")
+
+    mod = @eval module $(gensym())
+        kernel(n) = (Vector{Int}(undef, n); return)
+    end
+    @test_throws_message(InvalidIRError,
+                         Native.code_execution(mod.kernel, Tuple{Int})) do msg
+        occursin(GPUCompiler.RUNTIME_FUNCTION, msg) &&
+        !occursin(GPUCompiler.UNKNOWN_FUNCTION, msg)
+    end
+end
+
 @testset "unknown intrinsics" begin
     # Julia's codegen lowers these to a run-time error, which we report at compile time
     mod = @eval module $(gensym())

@@ -501,7 +501,15 @@ function constant_read(@nospecialize(job::CompilerJob), slot::GlobalVariable)
     return nothing
 end
 
-const libjulia = Ref{Ptr{Cvoid}}(C_NULL)
+# Whether `fn` is a function of the Julia runtime: most of it (`jl_gc_small_alloc`,
+# `jl_argument_error`, ...) is in libjulia-internal, and libjulia exports only part of it.
+function is_julia_runtime_function(fn::AbstractString)
+    for lib in (unsafe_load(cglobal(:jl_libjulia_handle, Ptr{Cvoid})),
+                unsafe_load(cglobal(:jl_libjulia_internal_handle, Ptr{Cvoid})))
+        lib != C_NULL && Libdl.dlsym_e(lib, fn) != C_NULL && return true
+    end
+    return false
+end
 
 function check_ir!(job, errors::Vector{IRError}, inst::LLVM.LoadInst)
     bt = backtrace(inst)
@@ -718,15 +726,7 @@ function check_ir!(job, errors::Vector{IRError}, inst::LLVM.CallInst, relocs::Re
         elseif isdeclaration(dest) && !LLVM.isintrinsic(dest) && !isintrinsic(job, fn) &&
                !(fn in externals)
             # figure out if the function lives in the Julia runtime library
-            if libjulia[] == C_NULL
-                paths = filter(Libdl.dllist()) do path
-                    name = splitdir(path)[2]
-                    startswith(name, "libjulia")
-                end
-                libjulia[] = Libdl.dlopen(first(paths))
-            end
-
-            if Libdl.dlsym_e(libjulia[], fn) != C_NULL
+            if is_julia_runtime_function(fn)
                 push!(errors, (RUNTIME_FUNCTION, bt, dest.name))
             else
                 push!(errors, (UNKNOWN_FUNCTION, bt, dest.name))
