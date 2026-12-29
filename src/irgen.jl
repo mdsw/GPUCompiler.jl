@@ -1,5 +1,25 @@
 # LLVM IR generation
 
+# The functions besides the entry that internalizing keeps external: those of the further entry
+# points (`entry_sources`), or with `keep_compiled`, of every compiled method instance.
+function kept_functions(@nospecialize(job::CompilerJob), mod::LLVM.Module, compiled)
+    names = String[]
+    keep_all = keep_compiled(job)
+    sources = entry_sources(job)
+    !keep_all && isempty(sources) && return names
+    extra = Set{MethodInstance}(sources)
+    for (mi, c) in compiled
+        keep_all || mi in extra || continue
+        for name in (c.func, c.specfunc)
+            name === nothing && continue
+            f = get(mod.functions, name, nothing)
+            (f === nothing || isdeclaration(f)) && continue
+            push!(names, name)
+        end
+    end
+    return names
+end
+
 function irgen(@nospecialize(job::CompilerJob))
     mod, compiled, gv_to_value = @tracepoint "emission" compile_method_instance(job)
     relocations = collect_julia_value_relocations!(job, mod, gv_to_value)
@@ -155,8 +175,13 @@ function irgen(@nospecialize(job::CompilerJob))
         end
 
         # internalize all functions and, but keep exported global variables.
+        # (and the further entry points; with `keep_compiled`, every compiled function)
         entry.linkage = LLVM.Linkage.External
         preserved_gvs = String[entry.name]
+        for name in kept_functions(job, mod, compiled)
+            mod.functions[name].linkage = LLVM.Linkage.External
+            push!(preserved_gvs, name)
+        end
         for gvar in mod.globals
             push!(preserved_gvs, gvar.name)
         end

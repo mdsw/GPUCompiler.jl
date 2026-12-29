@@ -23,6 +23,15 @@ end
 
 module Runtime end
 
+# further entry points and kept functions (`entry_sources`, `keep_compiled`)
+struct EntriesParams <: AbstractCompilerParams
+    sources::Vector{Core.MethodInstance}
+    keep::Bool
+end
+GPUCompiler.runtime_module(::CompilerJob{NativeCompilerTarget,EntriesParams}) = Runtime
+GPUCompiler.entry_sources(job::CompilerJob{NativeCompilerTarget,EntriesParams}) = job.config.params.sources
+GPUCompiler.keep_compiled(job::CompilerJob{NativeCompilerTarget,EntriesParams}) = job.config.params.keep
+
 NativeCompilerJob = CompilerJob{NativeCompilerTarget,CompilerParams}
 GPUCompiler.runtime_module(::NativeCompilerJob) = Runtime
 

@@ -3204,6 +3204,44 @@ end
     end
 end
 
+@testset "further entry points" begin
+    # `entry_sources` compiles further method instances into the job's module, with one
+    # inference and one code generation, so callees they share are compiled once; and
+    # `keep_compiled` keeps every compiled function external, not only the entries.
+    mod = @eval module $(gensym())
+        @noinline shared(x) = x * 3 + 1
+        first(x) = shared(x) + 1
+        second(x) = shared(x) * 2
+    end
+    mi(f) = GPUCompiler.methodinstance(typeof(f), Tuple{Int})
+    sources = [mi(mod.first), mi(mod.second)]
+    for keep in (false, true)
+        JuliaContext() do ctx
+            config = CompilerConfig(NativeCompilerTarget(), Native.EntriesParams(sources, keep);
+                                    kernel=false, entry_abi=:func, validate=false)
+            job = CompilerJob(sources[1], config)
+            ir, meta = GPUCompiler.compile(:llvm, job)
+            for s in sources
+                @test haskey(meta.compiled, s)
+                f = ir.functions[meta.compiled[s].func]
+                @test !isdeclaration(f) && LLVM.linkage(f) == LLVM.Linkage.External
+            end
+            callee = get(meta.compiled, mi(mod.shared), nothing)
+            @test callee !== nothing
+            defined = [f for f in ir.functions if !isdeclaration(f) &&
+                       occursin("shared", f.name)]
+            if keep
+                f = ir.functions[callee.specfunc]
+                @test LLVM.linkage(f) == LLVM.Linkage.External
+                @test count(f -> startswith(f.name, "julia_shared"), defined) == 1
+            else
+                @test all(f -> LLVM.linkage(f) != LLVM.Linkage.External, defined)
+            end
+            dispose(ir)
+        end
+    end
+end
+
 @testset "exception personality" begin
     # Julia's codegen gives functions with exception handlers `__julia_personality` on
     # Windows. Code for the Julia runtime of a Windows target keeps it; other code doesn't.

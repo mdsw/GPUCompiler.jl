@@ -701,6 +701,29 @@ isintrinsic(@nospecialize(job::CompilerJob), fn::String) = false
 runtime_cstring_type(@nospecialize(job::CompilerJob)) = Ptr{Cchar}
 
 """
+    entry_sources(job)::Vector{MethodInstance}
+
+Further method instances to compile into the job's module along with `job.source`: one
+inference and one code generation for all of them, so the callees they share are compiled once.
+Each is in the `compiled` dictionary of the job's metadata, and its functions stay external,
+as the entry's does. The default is none.
+
+A job whose result depends on these must have them in its configuration's parameters, which
+key GPUCompiler's caches.
+"""
+entry_sources(@nospecialize(job::CompilerJob)) = MethodInstance[]
+
+"""
+    keep_compiled(job)::Bool
+
+Whether every function compiled for the job, each callee's `func` and `specfunc` in the
+`compiled` dictionary of the job's metadata, keeps its name and stays external, instead of
+being internalized (and then inlined or removed). For a target that loads the compiled
+functions one by one, such as code bound into Julia's own cache. The default is `false`.
+"""
+keep_compiled(@nospecialize(job::CompilerJob)) = false
+
+"""
     call_policy(job) -> Union{Nothing, Function}
 
 `nothing` (the default), or a function `(caller, m, sig, rt) -> action` that decides about the

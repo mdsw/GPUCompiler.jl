@@ -636,6 +636,7 @@ end
             # global variables. this makes sure that the optimizer can, e.g.,
             # rewrite function signatures.
             preserved_gvs = collect(values(entrypoints))
+            append!(preserved_gvs, kept_functions(job, ir, compiled))
             for gvar in ir.globals
                 if gvar.linkage == LLVM.Linkage.External
                     push!(preserved_gvs, gvar.name)

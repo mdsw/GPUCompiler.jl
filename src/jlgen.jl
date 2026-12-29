@@ -1054,9 +1054,19 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
         error("Cannot compile $(latest_string(job.source)) for world $(job.world); method is only valid from world $(job.source.def.primary_world) onwards")
     end
 
-    # drive inference
+    # drive inference, for the source and for any further entry points
+    # (see `entry_sources`), which are compiled into the same module
     interp = get_interpreter(job)
     root_ci = drive_inference!(interp, job.source)
+    extra_sources = MethodInstance[mi for mi in entry_sources(job) if mi !== job.source]
+    extra_roots = Any[]
+    for mi in extra_sources
+        if mi.def.primary_world > job.world
+            error("Cannot compile $(latest_string(mi)) for world $(job.world); method is only valid from world $(mi.def.primary_world) onwards")
+        end
+        push!(extra_roots, drive_inference!(interp, mi))
+    end
+    is_root(ci′) = ci′ === root_ci || any(r -> r === ci′, extra_roots)
 
     # the cache handle for callback lookups: an owner token on 1.11+, a CodeCache on 1.10
     cache_handle = @static if HAS_INTEGRATED_CACHE
@@ -1067,7 +1077,20 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
 
     # gather (CI, CodeInfo) pairs for jl_emit_native (1.12+).
     codeinfo_pairs = if VERSION >= v"1.12.0-DEV.1823" && root_ci !== nothing
-        CompilerCaching.get_codeinfos(interp, root_ci)
+        pairs = CompilerCaching.get_codeinfos(interp, root_ci)
+        if !isempty(extra_roots)
+            # the entry points share callees: each code instance once
+            seen = Base.IdSet{CodeInstance}(first(p) for p in pairs)
+            for r in extra_roots
+                r === nothing && continue
+                for p in CompilerCaching.get_codeinfos(interp, r::CodeInstance)
+                    first(p) in seen && continue
+                    push!(seen, first(p))
+                    push!(pairs, p)
+                end
+            end
+        end
+        pairs
     else
         nothing
     end
@@ -1158,11 +1181,11 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
         elseif VERSION >= v"1.12.0-DEV.1667"
             ccall(:jl_create_native, Ptr{Cvoid},
                 (Vector{MethodInstance}, LLVM.API.LLVMOrcThreadSafeModuleRef, Ptr{Base.CodegenParams}, Cint, Cint, Cint, Csize_t, Ptr{Cvoid}),
-                [job.source], ts_mod, Ref(params), CompilationPolicyExtern, #=imaging mode=# 0, #=external linkage=# 0, job.world, Base.unsafe_convert(Ptr{Nothing}, lookup_cb))
+                MethodInstance[job.source; extra_sources], ts_mod, Ref(params), CompilationPolicyExtern, #=imaging mode=# 0, #=external linkage=# 0, job.world, Base.unsafe_convert(Ptr{Nothing}, lookup_cb))
         else
             ccall(:jl_create_native, Ptr{Cvoid},
                 (Vector{MethodInstance}, LLVM.API.LLVMOrcThreadSafeModuleRef, Ptr{Base.CodegenParams}, Cint, Cint, Cint, Csize_t),
-                [job.source], ts_mod, Ref(params), CompilationPolicyExtern, #=imaging mode=# 0, #=external linkage=# 0, job.world)
+                MethodInstance[job.source; extra_sources], ts_mod, Ref(params), CompilationPolicyExtern, #=imaging mode=# 0, #=external linkage=# 0, job.world)
         end
         @assert native_code != C_NULL
 
@@ -1420,7 +1443,7 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
         entry = compiled_entry(ci′)
         if haskey(compiled, mi)
             kept = compiled[mi]
-            if ci′ === root_ci
+            if is_root(ci′)
                 kept, entry = entry, kept
             end
             merge_functions!(llvm_mod, kept, entry)
@@ -1438,8 +1461,18 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
         entry !== nothing && (compiled[job.source] = entry)
     end
 
-    # ensure that the requested method instance was compiled
+    for (mi, r) in zip(extra_sources, extra_roots)
+        if !haskey(compiled, mi) && r !== nothing
+            entry = compiled_entry(r; required=false)
+            entry !== nothing && (compiled[mi] = entry)
+        end
+    end
+
+    # ensure that the requested method instances were compiled
     @assert haskey(compiled, job.source)
+    for mi in extra_sources
+        haskey(compiled, mi) || error("Entry point $mi was not compiled")
+    end
 
     # free the native code, and with it its reference to the LLVM context, so that the
     # context is freed when `JuliaContext` returns. that also frees the module we borrowed
