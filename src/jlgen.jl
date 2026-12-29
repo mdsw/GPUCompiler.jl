@@ -327,6 +327,9 @@ end
 
     # passes to run over the optimized Julia IR (see `julia_ir_passes`)
     julia_ir_passes::Tuple
+
+    # `nothing`, or what to do with calls of some methods (see `call_policy`)
+    call_policy::Any
 end
 
 @static if HAS_INTEGRATED_CACHE
@@ -336,11 +339,12 @@ function GPUInterpreter(world::UInt=Base.get_world_counter();
                         inf_params::CC.InferenceParams,
                         opt_params::CC.OptimizationParams,
                         always_inline::Bool=false,
-                        julia_ir_passes::Tuple=())
+                        julia_ir_passes::Tuple=(),
+                        call_policy=nothing)
     @assert world <= Base.get_world_counter()
     return GPUInterpreter{typeof(method_table_view)}(
         world, method_table_view, owner, INFERENCE_CACHE_TYPE(),
-        inf_params, opt_params, always_inline, julia_ir_passes)
+        inf_params, opt_params, always_inline, julia_ir_passes, call_policy)
 end
 
 function GPUInterpreter(interp::GPUInterpreter;
@@ -351,10 +355,11 @@ function GPUInterpreter(interp::GPUInterpreter;
                         inf_params::CC.InferenceParams=interp.inf_params,
                         opt_params::CC.OptimizationParams=interp.opt_params,
                         always_inline::Bool=interp.always_inline,
-                        julia_ir_passes::Tuple=interp.julia_ir_passes)
+                        julia_ir_passes::Tuple=interp.julia_ir_passes,
+                        call_policy=interp.call_policy)
     return GPUInterpreter{typeof(method_table_view)}(
         world, method_table_view, owner, inf_cache,
-        inf_params, opt_params, always_inline, julia_ir_passes)
+        inf_params, opt_params, always_inline, julia_ir_passes, call_policy)
 end
 
 CC.cache_owner(interp::GPUInterpreter) = interp.owner
@@ -367,11 +372,12 @@ function GPUInterpreter(world::UInt=Base.get_world_counter();
                         inf_params::CC.InferenceParams,
                         opt_params::CC.OptimizationParams,
                         always_inline::Bool=false,
-                        julia_ir_passes::Tuple=())
+                        julia_ir_passes::Tuple=(),
+                        call_policy=nothing)
     @assert world <= Base.get_world_counter()
     return GPUInterpreter{typeof(method_table_view)}(
         world, method_table_view, code_cache, Vector{CC.InferenceResult}(),
-        inf_params, opt_params, always_inline, julia_ir_passes)
+        inf_params, opt_params, always_inline, julia_ir_passes, call_policy)
 end
 
 function GPUInterpreter(interp::GPUInterpreter;
@@ -382,10 +388,11 @@ function GPUInterpreter(interp::GPUInterpreter;
                         inf_params::CC.InferenceParams=interp.inf_params,
                         opt_params::CC.OptimizationParams=interp.opt_params,
                         always_inline::Bool=interp.always_inline,
-                        julia_ir_passes::Tuple=interp.julia_ir_passes)
+                        julia_ir_passes::Tuple=interp.julia_ir_passes,
+                        call_policy=interp.call_policy)
     return GPUInterpreter{typeof(method_table_view)}(
         world, method_table_view, code_cache, inf_cache,
-        inf_params, opt_params, always_inline, julia_ir_passes)
+        inf_params, opt_params, always_inline, julia_ir_passes, call_policy)
 end
 
 CC.code_cache(interp::GPUInterpreter) = WorldView(interp.code_cache, interp.world)
@@ -413,6 +420,62 @@ CC.may_discard_trees(interp::GPUInterpreter) = VERSION >= v"1.12.0-DEV.1823"
 CC.verbose_stmt_info(interp::GPUInterpreter) = false
 end
 CC.method_table(interp::GPUInterpreter) = interp.method_table_view
+
+# A job's `call_policy` can take a call out of inference's hands, after inferring it as usual:
+# answered with a constant, or left to run-time dispatch (the callee isn't inlined, evaluated at
+# compile time or compiled with the job, its effects are unknown, and its result is `Any` or the
+# type the policy vouches for).
+@static if VERSION >= v"1.14.0-DEV"
+    function CC.abstract_call_gf_by_type(interp::GPUInterpreter, @nospecialize(func),
+                                         arginfo::CC.ArgInfo, si::CC.StmtInfo, @nospecialize(atype),
+                                         vtypes::Union{CC.VarTable,Nothing}, sv::CC.AbsIntState,
+                                         max_methods::Int)
+        call = @invoke CC.abstract_call_gf_by_type(interp::CC.AbstractInterpreter, func::Any,
+            arginfo::CC.ArgInfo, si::CC.StmtInfo, atype::Any, vtypes::Union{CC.VarTable,Nothing},
+            sv::CC.AbsIntState, max_methods::Int)
+        interp.call_policy === nothing && return call
+        return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
+            policy_call(interp, call, atype, max_methods, sv)
+        end
+    end
+elseif VERSION >= v"1.12.0-DEV"
+    function CC.abstract_call_gf_by_type(interp::GPUInterpreter, @nospecialize(func),
+                                         arginfo::CC.ArgInfo, si::CC.StmtInfo, @nospecialize(atype),
+                                         sv::CC.AbsIntState, max_methods::Int)
+        call = @invoke CC.abstract_call_gf_by_type(interp::CC.AbstractInterpreter, func::Any,
+            arginfo::CC.ArgInfo, si::CC.StmtInfo, atype::Any, sv::CC.AbsIntState, max_methods::Int)
+        interp.call_policy === nothing && return call
+        return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
+            policy_call(interp, call, atype, max_methods, sv)
+        end
+    end
+end
+
+# what the policy makes of a call of signature `atype`, inferred as `call` (a lookup that finds
+# more than `max_methods` is dispatched at run time anyway)
+function policy_call(interp::GPUInterpreter, call::CC.CallMeta, @nospecialize(atype), max_methods::Int,
+                     sv::CC.AbsIntState)
+    matches = CC.findall(atype, CC.method_table(interp); limit = max_methods)
+    matches === nothing && return call
+    caller = CC.frame_instance(sv)
+    n = 0
+    value, covers, typed = nothing, false, nothing
+    for m in matches
+        n += 1
+        covers = m.fully_covers
+        p = interp.call_policy(caller, m.method, atype, call.rt)
+        p === nothing && continue
+        p isa Some && (value = p; continue)
+        T = p === :dynamic ? Any : p::Type
+        typed = typed === nothing ? T : Union{typed, T}
+    end
+    typed === nothing || return CC.CallMeta(typed, Any, CC.Effects(), CC.NoCallInfo())
+    # a constant only for a call that can reach nothing else
+    if value !== nothing && n == 1 && covers
+        return CC.CallMeta(CC.Const(something(value)), Union{}, CC.EFFECTS_TOTAL, CC.NoCallInfo())
+    end
+    return call
+end
 
 # `Base.struct_subpadding`, which `reinterpret` branches on, is `:foldable`, but unresolved
 # calls in its body taint it as possibly reaching an overlay (JuliaLang/julia#49518). It

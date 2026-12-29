@@ -700,6 +700,31 @@ isintrinsic(@nospecialize(job::CompilerJob), fn::String) = false
 # should return an `LLVMPtr` in the matching address space.
 runtime_cstring_type(@nospecialize(job::CompilerJob)) = Ptr{Cchar}
 
+"""
+    call_policy(job) -> Union{Nothing, Function}
+
+`nothing` (the default), or a function `(caller, m, sig, rt) -> action` that decides about the
+calls that may reach the method `m`: `caller` is the method instance being inferred, `sig` the
+call's signature, `rt` what inference made of its result. The action:
+
+- `nothing`: compile the call as inferred.
+- `:dynamic`: leave it to dynamic dispatch at run time. The callee isn't inlined, evaluated at
+  compile time or compiled with the job, its effects are unknown, and its result is `Any`.
+- a type `T`: the same, with a result of type `T`, for which the policy vouches: the code
+  relies on it. (A policy that makes such a promise for another process should record it and
+  have it checked there.)
+- `Some(value)`: the call returns `value`, with no effects (for a call that can reach `m` only).
+
+For code compiled in one process to run in another whose methods may differ, such as a code
+library built on one system for another: a call that asks the system (`Sys.iswindows()`) is
+answered with the other system's value, and a method that reads the system or is defined
+differently on each is called as the running process's own. Julia 1.12 and later.
+
+The policy is part of the job's inference results, so it should be part of the job's
+`params` (and so of its cache token).
+"""
+call_policy(@nospecialize(job::CompilerJob)) = nothing
+
 # provide a specific interpreter to use. a custom interpreter must infer in `job.world` and
 # store its results where GPUCompiler looks them up: on 1.11+, under
 # `CC.cache_owner(interp) === cache_owner(job)`; on 1.10, in the `CodeCache` behind
@@ -712,7 +737,8 @@ function get_interpreter(@nospecialize(job::CompilerJob))
                    inf_params=inference_params(job),
                    opt_params=optimization_params(job),
                    always_inline=job.config.always_inline,
-                   julia_ir_passes=julia_ir_passes(job))
+                   julia_ir_passes=julia_ir_passes(job),
+                   call_policy=call_policy(job))
 end
 else
 function get_interpreter(@nospecialize(job::CompilerJob))
@@ -722,7 +748,8 @@ function get_interpreter(@nospecialize(job::CompilerJob))
                    inf_params=inference_params(job),
                    opt_params=optimization_params(job),
                    always_inline=job.config.always_inline,
-                   julia_ir_passes=julia_ir_passes(job))
+                   julia_ir_passes=julia_ir_passes(job),
+                   call_policy=call_policy(job))
 end
 end
 
