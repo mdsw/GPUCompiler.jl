@@ -726,8 +726,15 @@ function is_cglobal_candidate(value, relocs::Relocations)
         find_relocation(relocs, name) !== nothing && return false
     isdeclaration(value) || return false
     value isa LLVM.Function && LLVM.isintrinsic(value) && return false
+    name in LIVE_CGLOBALS && return false
     return startswith(name, "jl_")
 end
+
+# Runtime globals whose words change while Julia runs: a slot's copy, taken once, would go
+# stale, so the code keeps reading the runtime's own global. `jl_world_counter`: a
+# `@cfunction` sets the world age of its call from it, and with a copy from when the code was
+# loaded, every method defined since was "too new to be called from this world context".
+const LIVE_CGLOBALS = ("jl_world_counter",)
 
 function collect_cglobal_relocations!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                                      relocs::Relocations)
@@ -751,8 +758,54 @@ function collect_cglobal_relocations!(@nospecialize(job::CompilerJob), mod::LLVM
         end
 
         changed |= redirect_word_addresses!(cglobal_slot, f, "cglobal '$fn'")
+        fn in READONLY_CGLOBALS && (changed |= redirect_initializer_addresses!(cglobal_slot, f, mod))
     end
 
+    return changed
+end
+
+# Runtime globals whose words never change once Julia has started, so that a slot's copy of
+# a word is as good as the word itself, also where code holds its address
+const READONLY_CGLOBALS = ("jl_small_typeof",)
+
+# The address of a word of `value` inside a definition's initializer, such as the declared
+# return type in the cache of a `@cfunction` (a pointer to the word that holds the type; for
+# `Nothing`, a word of `jl_small_typeof`), becomes the address of the slot that holds the same
+# word. Data of a Windows DLL cannot hold the address of another DLL's data at all: `lld` would
+# need the run-time pseudo relocations of MinGW's C runtime, which a code library is without.
+function redirect_initializer_addresses!(slot_address, @nospecialize(value), mod::LLVM.Module)
+    dl = mod.datalayout
+    function offset_into(c)
+        c == value && return 0
+        c isa LLVM.ConstantExpr || return nothing
+        delta = constexpr_byte_offset(c, dl)
+        delta === nothing && return nothing
+        inner = offset_into(LLVM.operands(c)[1])
+        return inner === nothing ? nothing : inner + delta
+    end
+    function substitute(c)
+        off = offset_into(c)
+        off === nothing || return const_pointercast(slot_address(off), LLVM.value_type(c))
+        if c isa LLVM.ConstantArray || c isa LLVM.ConstantStruct
+            old = LLVM.Constant[LLVM.operands(c)...]
+            new = LLVM.Constant[substitute(x) for x in old]
+            new == old && return c
+            T = LLVM.value_type(c)
+            return c isa LLVM.ConstantArray ? LLVM.ConstantArray(LLVM.value_type(new[1]), new) :
+                                              LLVM.ConstantStruct(T, new)
+        end
+        return c
+    end
+    changed = false
+    for gv in collect(LLVM.globals(mod))
+        isdeclaration(gv) && continue
+        init = LLVM.initializer(gv)
+        init === nothing && continue
+        new = substitute(init)
+        new == init && continue
+        LLVM.initializer!(gv, new)
+        changed = true
+    end
     return changed
 end
 

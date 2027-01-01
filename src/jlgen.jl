@@ -1076,7 +1076,20 @@ function compile_method_instance(@nospecialize(job::CompilerJob))
     end
 
     # gather (CI, CodeInfo) pairs for jl_emit_native (1.12+).
-    codeinfo_pairs = if VERSION >= v"1.12.0-DEV.1823" && root_ci !== nothing
+    codeinfo_pairs = if VERSION >= v"1.12.0-DEV.1823" && root_ci !== nothing && !emit_callees(job)
+        # only the entries' own code: their callees are not walked (`get_codeinfos` prepares
+        # the whole call tree, all of which would be dropped)
+        pairs = Pair{CodeInstance,CodeInfo}[]
+        for r in Any[root_ci; extra_roots]
+            r === nothing && continue
+            src = CompilerCaching.get_source(r)
+            src === nothing && (src = first(CompilerCaching.get_codeinfos(interp, r))[2])
+            CompilerCaching.resolve_dynamic_invokes(interp) &&
+                (src = CompilerCaching.resolve_invoke_targets(interp, src))
+            push!(pairs, r => src)
+        end
+        pairs
+    elseif VERSION >= v"1.12.0-DEV.1823" && root_ci !== nothing
         pairs = CompilerCaching.get_codeinfos(interp, root_ci)
         if !isempty(extra_roots)
             # the entry points share callees: each code instance once

@@ -3066,6 +3066,28 @@ end
                              GPUCompiler.collect_cglobal_relocations!(job, mod, relocs)) do msg
             occursin("Unsupported cglobal 'jl_small_typeof' load", msg)
         end
+
+        # A `@cfunction`'s cache holds the address of the word with its declared return type
+        # (for a small-tagged type, a word of `jl_small_typeof`): the slot holding that word
+        # stands in for it, as a Windows DLL's data can't hold another DLL's data address.
+        if !GPUCompiler.supports_typed_pointers(ctx)
+            mod = parse(LLVM.Module, """
+                @jl_small_typeof = external global i8
+                @cache = private global [3 x ptr] [ptr null, ptr getelementptr (i8, ptr @jl_small_typeof, i64 $bool_offset), ptr inttoptr (i64 1 to ptr)]
+
+                define ptr @entry() {
+                    %declrt = load ptr, ptr getelementptr (i8, ptr @cache, i64 8)
+                    %rt = load ptr, ptr %declrt
+                    ret ptr %rt
+                }""")
+            relocs = GPUCompiler.Relocations()
+            @test GPUCompiler.collect_cglobal_relocations!(job, mod, relocs)
+            rec = only(relocs.records)
+            @test rec.target == GPUCompiler.CGlobalRef(:jl_small_typeof; offset=bool_offset)
+            init = string(mod.globals["cache"])
+            @test !occursin("@jl_small_typeof", init)
+            @test occursin("@$(rec.name)", init)
+        end
     end
 end
 

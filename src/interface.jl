@@ -714,6 +714,15 @@ key GPUCompiler's caches.
 entry_sources(@nospecialize(job::CompilerJob)) = MethodInstance[]
 
 """
+    emit_callees(job)::Bool
+
+Whether the job's module also gets the code of the functions its entries call (the default),
+or only the entries' own: a call to any other function is then left to Julia's code generator
+as it is for code it was not given.
+"""
+emit_callees(@nospecialize(job::CompilerJob)) = true
+
+"""
     keep_compiled(job)::Bool
 
 Whether every function compiled for the job, each callee's `func` and `specfunc` in the
